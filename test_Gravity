@@ -1,0 +1,355 @@
+############################################################
+# RABVITG — SOLVE (NO ESTIMATION)
+#
+# This function does NOT estimate any parameter. It takes the model
+# parameters (A1,A2,alpha1,alpha2,umin1,umin2,r,a1,a2,beta1,beta2,
+# sigma) as GIVEN inputs -e.g. the ones that came out of a previous
+# estimation- and reproduces EXACTLY what the "evaluation" part of
+# the original script did with them:
+#
+#   1) Builds an initial value-function guess v0 on the WARPED grid
+#      x1 = xmin + (xmax-xmin)*s^2 (s in [0,1]), exactly as the
+#      "SOLVE HJB" section of the original script did.
+#   2) Solves the DYNAMIC GAME (LOVE2D) once, with the parameters
+#      held fixed, to obtain the EQUILIBRIUM OPTIMAL POLICIES
+#      (uold1, uold2), defined over the UNIFORM grid x1_old (the
+#      grid LOVE2D itself uses internally).
+#   3) Runs the same MONTE CARLO SIMULATION as the original
+#      "STOCHASTIC SIMULATION" block: J independent noisy paths
+#      (eps = sqrt(dt)*sigma*rnorm()), averaged at each annual
+#      sampling point -this is what the original script plots as
+#      the fitted curve (summ_y$mean) and the effort (summ_eff$mean,
+#      i.e. c1/umin1 and c2/umin2).
+#
+# IMPORTANT FIX vs. the previous version: valfun1/valfun2 and LOVE2D
+# in the ORIGINAL script read xmin, xmax, dt, rho1 from the GLOBAL
+# environment (they are never passed in as arguments there). The
+# previous version of this function kept that same pattern for
+# valfun1/valfun2 but NOT for the rest of the pipeline, so if your R
+# session had different leftover globals, the equilibrium was solved
+# on the WRONG state grid without any error being raised -silently
+# producing a different curve. This version passes xmin, xmax, dt,
+# rho1 EXPLICITLY through every call (solve_rabvitg -> LOVE2D ->
+# valfun1/valfun2), so the result never depends on anything outside
+# the function call.
+############################################################
+
+library(pracma)
+library(ggplot2)
+library(cowplot)
+library(dplyr)
+library(tidyr)
+library(tibble)
+
+# ====================
+# OBSERVED DATA (embedded directly in the script, as in the
+# original estimation script)
+# ====================
+
+Happyness_data <- c(
+  6.12, 5.92, 6.03, 5.88, 5.79, 5.9, 5.72, 5.75, 5.72, 5.70,
+  5.66, 5.81, 5.82, 5.52, 5.49, 5.76, 5.44, 5.59, 5.63, 5.55,
+  5.66, 5.6, 5.55, 5.82, 5.47, 5.73, 5.56, 5.62, 5.61
+)
+
+# ====================
+# VALUE FUNCTIONS (needed so that LOVE2D can solve the game; they
+# do NOT estimate anything, they only evaluate each player's
+# Bellman equation for a candidate policy k, given fixed parameters).
+# xmin, xmax, dt, rho1 are now EXPLICIT arguments -no reliance on
+# the global environment, unlike the original script.
+# ====================
+
+valfun1 <- function(k,x01,u01,u02,x1,v0,umin1,r,a1,a2,alpha1,beta1,A1,sigma,
+                    xmin,xmax,dt,rho1){
+  xnew1 <- x01 + dt*(-r*x01 + a1*k + a2*u02) + sqrt(dt)*sigma
+  xnew1 <- pmax(xmin*0.90, pmin(xmax*1.10, xnew1))
+  xnew2 <- x01 + dt*(-r*x01 + a1*k + a2*u02) - sqrt(dt)*sigma
+  xnew2 <- pmax(xmin*0.90, pmin(xmax*1.10, xnew2))
+  val1_interp1 <- cubicspline(x1, v0[, 1], xi = xnew1)
+  val1_interp2 <- cubicspline(x1, v0[, 1], xi = xnew2)
+  V <- mean(c(val1_interp1, val1_interp2))
+  
+  val1 <- dt*(A1*(x01+1)^alpha1) -
+    (beta1*(k-umin1)^2 + ((1-beta1)*(k-umin1)^2)/(1+(k-umin1)^2)) +
+    (1-dt*rho1)*V
+  
+  return(-val1)
+}
+
+valfun2 <- function(k,x01,u01,u02,x1,v0,umin2,r,a1,a2,alpha2,beta2,A2,sigma,
+                    xmin,xmax,dt,rho1){
+  xnew1 <- x01 + dt*(-r*x01 + a1*u01 + a2*k) + sqrt(dt)*sigma
+  xnew1 <- pmax(xmin*0.90, pmin(xmax*1.10, xnew1))
+  xnew2 <- x01 + dt*(-r*x01 + a1*u01 + a2*k) - sqrt(dt)*sigma
+  xnew2 <- pmax(xmin*0.90, pmin(xmax*1.10, xnew2))
+  val2_interp1 <- cubicspline(x1, v0[, 2], xi = xnew1)
+  val2_interp2 <- cubicspline(x1, v0[, 2], xi = xnew2)
+  V <- mean(c(val2_interp1, val2_interp2))
+  
+  val2 <- dt*(A2*(x01+1)^alpha2) -
+    (beta2*(k-umin2)^2 + ((1-beta2)*(k-umin2)^2)/(1+(k-umin2)^2)) +
+    (1-dt*rho1)*V
+  
+  return(-val2)
+}
+
+# ====================
+# DYNAMIC GAME: given (A1,A2,alpha1,alpha2,umin1,umin2,r,a1,a2,
+# beta1,beta2,sigma) FIXED, solves the fixed point of equilibrium
+# policies (uold1,uold2) by policy iteration. This is "solving the
+# game", not estimating anything: no model parameter changes inside
+# this function. Internally it always uses a UNIFORM state grid
+# (seq(xmin,xmax,length.out=Num)) -exactly as in the original
+# script, regardless of what grid was used to build the v0 passed
+# in from outside.
+# ====================
+
+LOVE2D <- function(Num, umin1,umin2, itmax, uold1,uold2,v0,
+                   r,a1,a2,alpha1,alpha2,beta1,beta2,A1,A2,sigma,
+                   xmin,xmax,dt,rho1) {
+  
+  tol <- 0.001
+  N <- Num
+  x1 <- seq(xmin,xmax,length.out = Num)
+  
+  dif <- c(tol + 1000, 2)
+  its <- 1
+  
+  k11 <- numeric(N)
+  k22 <- numeric(N)
+  v1 <- matrix(0, nrow = N, ncol = 2)
+  
+  while (max(dif) > tol & its < itmax) {
+    uold1 <- k11
+    uold2 <- k22
+    
+    for (i in 1:N) {
+      x01 <- x1[i]
+      u01 <- uold1[i]
+      u02 <- uold2[i]
+      
+      tolg <- 0.00001
+      errorg <- tolg + 1
+      itsg <- 1
+      
+      while (errorg > tolg & itsg < 25) {
+        itsg <- itsg + 1
+        
+        k1 <- optimise(valfun1, interval = c(umin1, 100), x01 = x01, u01 = u01, u02 = u02,
+                       x1 = x1, v0 = v0, umin1 = umin1, r=r,a1=a1,a2=a2,
+                       alpha1=alpha1,beta1=beta1,A1=A1,sigma=sigma,
+                       xmin=xmin,xmax=xmax,dt=dt,rho1=rho1)$minimum
+        k2 <- optimise(valfun2, interval = c(umin2, 100), x01 = x01, u01 = u01, u02 = u02,
+                       x1 = x1, v0 = v0, umin2 = umin2, r=r,a1=a1,a2=a2,
+                       alpha2=alpha2,beta2=beta2,A2=A2,sigma=sigma,
+                       xmin=xmin,xmax=xmax,dt=dt,rho1=rho1)$minimum
+        
+        policystar <- c(k1, k2)
+        policyold <- c(u01, u02)
+        errorg <- max(abs(policystar - policyold))
+        u01 <- 0.99 * k1 + 0.01 * u01
+        u02 <- 0.99 * k2 + 0.01 * u02
+      }
+      
+      k11[i] <- u01
+      k22[i] <- u02
+      
+      v1[i, 1] <- (-valfun1(u01, x01, u01, u02, x1, v0, umin1,r,a1,a2,alpha1,beta1,A1,sigma,
+                            xmin,xmax,dt,rho1))
+      v1[i, 2] <- (-valfun2(u02, x01, u01, u02, x1, v0, umin2,r,a1,a2,alpha2,beta2,A2,sigma,
+                            xmin,xmax,dt,rho1))
+    }
+    
+    unew <- cbind(k11, k22)
+    dif <- max(abs(unew - cbind(uold1, uold2)))
+    dif <- tail(dif, 1)
+    
+    v0[,1] <- v1[,1]
+    v0[,2] <- v1[,2]
+    
+    its <- its + 1
+  }
+  
+  return(list(v0_0 = v0, k11 = k11, k22 = k22))
+}
+
+############################################################
+# solve_rabvitg: MAIN FUNCTION. Takes the model parameters (already
+# estimated elsewhere), solves the game, and reproduces the
+# "evaluation" section of the original script exactly: Monte Carlo
+# simulation of J stochastic paths, averaged into a fitted curve and
+# an effort series, together with their fan-chart quantile bands.
+# No parameter-estimation step is included anywhere.
+############################################################
+
+solve_rabvitg <- function(A1, A2, alpha1, alpha2,
+                          umin1, umin2,
+                          r, a1, a2,
+                          beta1, beta2,
+                          sigma,
+                          Happyness = Happyness_data,
+                          Num = 7, xmin = 3.5, xmax = 6.5,
+                          dt = 1/12, rho1 = 0.1,
+                          itmax_love = 200,
+                          J = 5000,
+                          seed = NULL,
+                          make_plot = TRUE) {
+  
+  n_obs <- length(Happyness)
+  Dur   <- seq_len(n_obs)
+  
+  if (!is.null(seed)) set.seed(seed)
+  
+  # ---- 1) Initial value-function guess, on the WARPED grid, exactly
+  # as the original script's "SOLVE HJB" section ----
+  s      <- seq(0, 1, length.out = Num)
+  x1_v0  <- xmin + (xmax - xmin) * s^2
+  v0     <- cbind(dt * (A1 * (x1_v0 + 1)^alpha1), dt * (A2 * (x1_v0 + 1)^alpha2))
+  
+  # ---- 2) Solve the game once with the given parameters ----
+  # (this gives the equilibrium OPTIMAL POLICIES uold1/uold2, defined
+  # over LOVE2D's own internal UNIFORM grid)
+  sol <- LOVE2D(Num, umin1, umin2, itmax_love,
+                rep(0, Num), rep(0, Num), v0,
+                r, a1, a2, alpha1, alpha2, beta1, beta2, A1, A2, sigma,
+                xmin, xmax, dt, rho1)
+  uold1 <- sol$k11
+  uold2 <- sol$k22
+  
+  # Uniform grid the policies are defined over (matches LOVE2D's
+  # internal x1, so the interpolation below is consistent with it)
+  x1_old <- seq(xmin, xmax, length.out = Num)
+  
+  # ---- 3) MONTE CARLO SIMULATION: J stochastic paths, exactly as
+  # the original script's "STOCHASTIC SIMULATION" block ----
+  T_steps <- 12 * n_obs
+  
+  x  <- matrix(NA_real_, T_steps, J)
+  c1 <- matrix(NA_real_, T_steps, J)
+  c2 <- matrix(NA_real_, T_steps, J)
+  
+  x[1, ] <- Happyness[1]
+  c1[1, ] <- cubicspline(x1_old, uold1, xi = x[1, ])
+  c2[1, ] <- cubicspline(x1_old, uold2, xi = x[1, ])
+  
+  for (i in 1:(T_steps - 1)) {
+    eps <- sqrt(dt) * sigma * rnorm(J)
+    
+    x[i + 1, ] <- x[i, ] + dt * (-r * x[i, ] + a1 * (c1[i, ] + c2[i, ])) + eps
+    x[i + 1, ] <- pmax(xmin * 0.9, pmin(xmax * 1.10, x[i + 1, ]))
+    
+    c1[i + 1, ] <- cubicspline(x1_old, uold1, xi = x[i + 1, ])
+    c2[i + 1, ] <- cubicspline(x1_old, uold2, xi = x[i + 1, ])
+  }
+  
+  idx_annual <- seq(1, T_steps, by = 12)
+  y_sim    <- x [idx_annual, , drop = FALSE]
+  c1_y_sim <- c1[idx_annual, , drop = FALSE]
+  c2_y_sim <- c2[idx_annual, , drop = FALSE]
+  
+  DF_sim <- tibble(
+    Sim  = rep(seq_len(J), each = n_obs),
+    Dur  = rep(seq_len(n_obs), times = J),
+    y    = as.vector(y_sim),
+    c1_y = as.vector(c1_y_sim),
+    c2_y = as.vector(c2_y_sim)
+  )
+  
+  # ---- 4) Fan-chart summaries (same quantiles as the original) ----
+  summ_y <- DF_sim %>%
+    group_by(Dur) %>%
+    summarise(q025 = quantile(y, 0.025), q975 = quantile(y, 0.975),
+              q50 = quantile(y, 0.50), mean = mean(y), .groups = "drop")
+  
+  summ_eff <- DF_sim %>%
+    mutate(eff1 = c1_y / umin1, eff2 = c2_y / umin2) %>%
+    group_by(Dur) %>%
+    summarise(eff1_mean = mean(eff1), eff2_mean = mean(eff2),
+              eff1_q025 = quantile(eff1, 0.025), eff1_q975 = quantile(eff1, 0.975),
+              eff2_q025 = quantile(eff2, 0.025), eff2_q975 = quantile(eff2, 0.975),
+              .groups = "drop")
+  
+  y          <- summ_y$mean            # fitted curve = Monte Carlo mean trajectory
+  c1_relative <- summ_eff$eff1_mean    # relative effort c1/umin1, Monte Carlo mean
+  c2_relative <- summ_eff$eff2_mean    # relative effort c2/umin2, Monte Carlo mean
+  
+  error       <- sum(abs(Happyness - y))
+  correlation <- suppressWarnings(cor(Happyness, y))
+  
+  # ---- 5) Plots ----
+  g_fit    <- NULL
+  g_effort <- NULL
+  
+  if (make_plot) {
+    
+    data_obs <- tibble(Dur = Dur, Happyness = Happyness)
+    
+    g_fit <- ggplot() +
+      geom_ribbon(data = summ_y, aes(x = Dur, ymin = q025, ymax = q975),
+                  fill = "#9ecae1", alpha = 0.3) +
+      geom_line(data = summ_y, aes(x = Dur, y = mean), color = "red", linewidth = 1.2) +
+      geom_point(data = data_obs, aes(x = Dur, y = Happyness),
+                 color = "#2C7BB6", size = 2, alpha = 0.8) +
+      labs(x = "Duration", y = "Feeling",
+           title = sprintf("Fit (error=%.3f, corr=%.3f)", error, correlation)) +
+      theme_minimal(base_size = 13)
+    
+    df_eff <- bind_rows(
+      summ_eff %>% transmute(Dur, effort = eff1_mean, q025 = eff1_q025, q975 = eff1_q975,
+                             player = "Player 1 (c1/umin1)"),
+      summ_eff %>% transmute(Dur, effort = eff2_mean, q025 = eff2_q025, q975 = eff2_q975,
+                             player = "Player 2 (c2/umin2)")
+    )
+    
+    g_effort <- ggplot(df_eff, aes(x = Dur, y = effort, color = player, fill = player)) +
+      geom_ribbon(aes(ymin = q025, ymax = q975), alpha = 0.2, color = NA) +
+      geom_line(linewidth = 1.1) +
+      labs(x = "Duration", y = "Relative effort (c/umin)", color = NULL, fill = NULL,
+           title = "Relative effort over time (Monte Carlo mean, 95% band)") +
+      theme_minimal(base_size = 13) +
+      theme(legend.position = "top")
+    
+    print(plot_grid(g_fit, g_effort, ncol = 1))
+  }
+  
+  # ---- 6) Result ----
+  list(
+    parameters = list(A1=A1, A2=A2, alpha1=alpha1, alpha2=alpha2,
+                      umin1=umin1, umin2=umin2, r=r, a1=a1, a2=a2,
+                      beta1=beta1, beta2=beta2, sigma=sigma),
+    x1_old = x1_old,          # uniform state grid the policies are defined over
+    uold1  = uold1,           # equilibrium optimal policy, player 1 (over x1_old)
+    uold2  = uold2,           # equilibrium optimal policy, player 2 (over x1_old)
+    Dur   = Dur,
+    Happyness = Happyness,    # observed points
+    y     = y,                # fitted curve = Monte Carlo mean trajectory (same length as Happyness)
+    c1_relative = c1_relative,  # relative effort c1/umin1 over time (Monte Carlo mean)
+    c2_relative = c2_relative,  # relative effort c2/umin2 over time (Monte Carlo mean)
+    summ_y    = summ_y,        # full fan-chart summary for the fitted curve
+    summ_eff  = summ_eff,      # full fan-chart summary for both players' relative effort
+    error       = error,
+    correlation = correlation,
+    plots = list(fit = g_fit, effort = g_effort)
+  )
+}
+
+############################################################
+# EXAMPLE CALL (commented): with the parameters that came out of a
+# previous estimation, just call the function -no need to
+# re-estimate anything. The Happyness series is already embedded
+# above, so it does not need to be passed again.
+#
+# result <- solve_rabvitg(
+#   A1 = 1.10, A2 = 1.10, alpha1 = 0.8430, alpha2 = 0.8430,
+#   umin1 = 0.4170, umin2 = 0.4170,
+#   r = 0.12862, a1 = 1.0784, a2 = 1.0784,
+#   beta1 = 1.45, beta2 = 1.45,
+#   sigma = 0
+# )
+#
+# result$y              # fitted curve (Monte Carlo mean)
+# result$c1_relative    # player 1 relative effort over time
+# result$uold1          # optimal policy (as a function of the state)
+# result$error; result$correlation
+############################################################
